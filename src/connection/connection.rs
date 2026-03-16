@@ -316,7 +316,11 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Connection<T> {
                     if self.state == ConnectionState::Open {
                         self.state = ConnectionState::Closing;
                         let response = if let Some(ref cf) = close_frame {
-                            Frame::close(Some(cf.code.as_u16()), &cf.reason)
+                            if cf.code.is_valid() && !cf.code.is_reserved() {
+                                Frame::close(Some(cf.code.as_u16()), &cf.reason)
+                            } else {
+                                Frame::close(Some(CloseCode::ProtocolError.as_u16()), "")
+                            }
                         } else {
                             Frame::close(None, "")
                         };

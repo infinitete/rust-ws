@@ -11,7 +11,9 @@ pub mod validation;
 
 pub use assembler::{AssembledMessage, MessageAssembler};
 pub use frame::Frame;
-pub use handshake::{HandshakeRequest, HandshakeResponse, WS_GUID, compute_accept_key};
+pub use handshake::{
+    HandshakeRequest, HandshakeResponse, WS_GUID, compute_accept_key, generate_key,
+};
 pub use mask::{apply_mask, apply_mask_fast};
 pub use opcode::OpCode;
 pub use utf8::{Utf8Validator, validate_utf8};

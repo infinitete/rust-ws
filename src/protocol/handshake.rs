@@ -6,6 +6,7 @@ use crate::error::{Error, Result};
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use sha1::{Digest, Sha1};
 use std::collections::HashMap;
+use subtle::ConstantTimeEq;
 
 /// The WebSocket GUID used in the Sec-WebSocket-Accept calculation (RFC 6455).
 pub const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
@@ -91,6 +92,20 @@ pub fn compute_accept_key(key: &str) -> String {
     BASE64.encode(hash)
 }
 
+/// Generate a cryptographically random `Sec-WebSocket-Key` value (RFC 6455 §4.1).
+///
+/// Produces 16 random bytes via CSPRNG and base64-encodes them (24 characters with padding).
+///
+/// # Panics
+///
+/// Panics if the operating system CSPRNG fails (extremely rare).
+#[must_use]
+pub fn generate_key() -> String {
+    let mut key = [0u8; 16];
+    getrandom::getrandom(&mut key).expect("failed to generate WebSocket key");
+    BASE64.encode(key)
+}
+
 /// Validate the Origin header against a list of allowed origins.
 ///
 /// # Arguments
@@ -109,7 +124,16 @@ pub fn validate_origin(origin: Option<&str>, allowed: &[String]) -> Result<()> {
     }
 
     match origin {
-        Some(o) if allowed.iter().any(|a| a == o) => Ok(()),
+        Some(o)
+            if allowed.iter().any(|a| {
+                if a.len() != o.len() {
+                    return false;
+                }
+                a.as_bytes().ct_eq(o.as_bytes()).into()
+            }) =>
+        {
+            Ok(())
+        }
         Some(o) => Err(Error::OriginNotAllowed {
             origin: o.to_string(),
         }),
@@ -422,7 +446,8 @@ impl HandshakeResponse {
             )));
         }
 
-        let headers = parse_headers(lines, None)?;
+        let response_security_headers = ["sec-websocket-accept"];
+        let headers = parse_headers(lines, Some(&response_security_headers))?;
 
         // Validate Upgrade header
         let upgrade = headers
@@ -466,6 +491,22 @@ impl HandshakeResponse {
             protocol,
             extensions,
         })
+    }
+
+    /// Verify the `Sec-WebSocket-Accept` value against the expected key (RFC 6455 §4.1 step 7).
+    ///
+    /// Uses constant-time comparison to prevent timing attacks.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::AcceptKeyMismatch`] if the accept value doesn't match.
+    pub fn verify(&self, key: &str) -> Result<()> {
+        let expected = compute_accept_key(key);
+        if expected.as_bytes().ct_eq(self.accept.as_bytes()).into() {
+            Ok(())
+        } else {
+            Err(Error::AcceptKeyMismatch)
+        }
     }
 }
 

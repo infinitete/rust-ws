@@ -224,7 +224,8 @@ impl Frame {
     pub fn close(code: Option<u16>, reason: &str) -> Self {
         let payload = if let Some(code) = code {
             let mut data = code.to_be_bytes().to_vec();
-            data.extend_from_slice(reason.as_bytes());
+            let max_reason = 123usize.min(reason.len());
+            data.extend_from_slice(&reason.as_bytes()[..max_reason]);
             data
         } else {
             Vec::new()

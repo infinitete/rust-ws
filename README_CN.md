@@ -83,8 +83,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 ### 客户端
 
 ```rust
-use rsws::{Connection, Config, Role, Message, CloseCode};
-use rsws::protocol::handshake::{HandshakeRequest, HandshakeResponse, compute_accept_key};
+use rsws::{Connection, Config, Role, Message, CloseCode, generate_key};
+use rsws::protocol::handshake::HandshakeResponse;
 use tokio::net::TcpStream;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -93,14 +93,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut stream = TcpStream::connect("127.0.0.1:8080").await?;
     
     // 执行 HTTP 升级握手
-    let key = rsws::protocol::handshake::generate_key();
-    let request = HandshakeRequest::new("127.0.0.1:8080", "/", &key);
-    stream.write_all(request.to_string().as_bytes()).await?;
+    let key = generate_key();
+    let request = format!(
+        "GET / HTTP/1.1\r\n\
+         Host: 127.0.0.1:8080\r\n\
+         Upgrade: websocket\r\n\
+         Connection: Upgrade\r\n\
+         Sec-WebSocket-Key: {}\r\n\
+         Sec-WebSocket-Version: 13\r\n\
+         \r\n",
+        key
+    );
+    stream.write_all(request.as_bytes()).await?;
     
     let mut buf = [0u8; 1024];
     let n = stream.read(&mut buf).await?;
     let response = HandshakeResponse::parse(&buf[..n])?;
-    assert_eq!(response.accept, compute_accept_key(&key));
+    response.verify(&key)?;
     
     // 创建 WebSocket 连接
     let mut conn = Connection::new(stream, Role::Client, Config::client());

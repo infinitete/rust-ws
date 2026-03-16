@@ -128,6 +128,10 @@ pub enum Error {
         max: u64,
     },
 
+    /// Sec-WebSocket-Accept mismatch during handshake verification.
+    #[error("Accept key verification failed")]
+    AcceptKeyMismatch,
+
     /// Origin not in allowed list (CSWSH protection).
     #[error("Origin not allowed: {origin}")]
     OriginNotAllowed {
