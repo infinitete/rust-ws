@@ -106,8 +106,12 @@ impl<T> Connection<T> {
     }
 
     fn sync_validator_extensions(&mut self) {
-        self.codec
-            .set_allowed_rsv_bits(self.extensions.negotiated_rsv_mask());
+        let max_message_size = self.codec.config().limits.max_message_size;
+        let negotiated_rsv_mask = self.extensions.negotiated_rsv_mask();
+        self.codec.set_allowed_rsv_bits(negotiated_rsv_mask);
+        self.assembler
+            .set_allow_extension_wire_overhead(negotiated_rsv_mask != 0);
+        self.extensions.set_max_message_size(max_message_size);
     }
 
     fn frame_rsv_bits(frame: &Frame) -> u8 {
@@ -129,71 +133,15 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Connection<T> {
     /// - `Error::FrameTooLarge` if a fragment exceeds `limits.max_frame_size`
     /// - I/O errors from the underlying stream
     pub async fn send(&mut self, message: Message) -> Result<()> {
-        if !self.state.can_send() {
-            return Err(Error::ConnectionClosed(None));
-        }
-
-        self.sync_validator_extensions();
-
-        if let Some(code) = match &message {
-            Message::Close(Some(cf)) if !cf.code.is_valid() || cf.code.is_reserved() => {
-                Some(cf.code.as_u16())
-            }
-            _ => None,
-        } {
-            return Err(Error::InvalidCloseCode(code));
-        }
-
-        // Control frames are never fragmented
-        if message.is_control() {
-            let frame = Frame::from(message);
-            frame.validate()?;
-            self.codec.write_frame(&frame).await?;
-            self.codec.flush().await?;
-            return Ok(());
-        }
-
-        // Validate message size before processing
-        let payload = message.payload();
-        self.codec
-            .config()
-            .limits
-            .check_message_size(payload.len())?;
-
-        let opcode = if message.is_text() {
-            OpCode::Text
-        } else {
-            OpCode::Binary
-        };
-
-        let fragment_size = self.codec.config().fragment_size;
-
-        if payload.len() <= fragment_size {
-            // Small message: single frame with extension encoding
-            let mut frame = Frame::from(message);
-            self.extensions.encode(&mut frame)?;
-            self.codec.write_frame(&frame).await?;
-        } else {
-            // Large message: fragment into multiple frames
-            let fragmenter = MessageFragmenter::new(payload, opcode, fragment_size);
-            let mut is_first = true;
-
-            for mut frame in fragmenter {
-                // RFC 7692: Extension encoding only on first frame
-                if is_first && frame.opcode.is_data() {
-                    self.extensions.encode(&mut frame)?;
-                    is_first = false;
-                }
-                self.codec.write_frame(&frame).await?;
-            }
-        }
-
-        self.codec.flush().await?;
-        Ok(())
+        self.send_inner(message, true).await
     }
 
     /// Send message without flushing. Call flush() when ready.
     pub async fn send_no_flush(&mut self, message: Message) -> Result<()> {
+        self.send_inner(message, false).await
+    }
+
+    async fn send_inner(&mut self, message: Message, flush: bool) -> Result<()> {
         if !self.state.can_send() {
             return Err(Error::ConnectionClosed(None));
         }
@@ -211,18 +159,22 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Connection<T> {
 
         // Control frames are never fragmented
         if message.is_control() {
+            let is_close = matches!(message, Message::Close(_));
             let frame = Frame::from(message);
             frame.validate()?;
             self.codec.write_frame(&frame).await?;
+            if is_close {
+                self.state = ConnectionState::Closing;
+            }
+            if flush {
+                self.codec.flush().await?;
+            }
             return Ok(());
         }
 
         // Validate message size before processing
-        let payload = message.payload();
-        self.codec
-            .config()
-            .limits
-            .check_message_size(payload.len())?;
+        let payload_len = message.payload().len();
+        self.codec.config().limits.check_message_size(payload_len)?;
 
         let opcode = if message.is_text() {
             OpCode::Text
@@ -231,24 +183,30 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Connection<T> {
         };
 
         let fragment_size = self.codec.config().fragment_size;
+        let mut message_frame = Frame::from(message);
+        // RFC 7692: compress the complete message before fragmentation.
+        self.extensions.encode(&mut message_frame)?;
 
-        if payload.len() <= fragment_size {
-            let mut frame = Frame::from(message);
-            self.extensions.encode(&mut frame)?;
-            self.codec.write_frame(&frame).await?;
+        if message_frame.payload().len() <= fragment_size {
+            self.codec.write_frame(&message_frame).await?;
         } else {
-            let fragmenter = MessageFragmenter::new(payload, opcode, fragment_size);
             let mut is_first = true;
-
-            for mut frame in fragmenter {
-                if is_first && frame.opcode.is_data() {
-                    self.extensions.encode(&mut frame)?;
+            let fragmenter = MessageFragmenter::new(message_frame.payload(), opcode, fragment_size);
+            for mut fragment in fragmenter {
+                if is_first {
+                    // Extension RSV bits belong only to the first fragment.
+                    fragment.rsv1 = message_frame.rsv1;
+                    fragment.rsv2 = message_frame.rsv2;
+                    fragment.rsv3 = message_frame.rsv3;
                     is_first = false;
                 }
-                self.codec.write_frame(&frame).await?;
+                self.codec.write_frame(&fragment).await?;
             }
         }
 
+        if flush {
+            self.codec.flush().await?;
+        }
         Ok(())
     }
 
@@ -273,20 +231,29 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Connection<T> {
     /// - Close frame handling and response
     ///
     /// Returns `Ok(Some(Message))` for normal messages, `Ok(None)` when the
-    /// connection has been closed, or an error.
+    /// connection has been closed, or an error. Any error is fatal for the
+    /// connection and transitions it to [`ConnectionState::Closed`].
     ///
     /// ## Errors
     ///
     /// - Protocol errors (invalid frame, UTF-8 violation, etc.)
     /// - I/O errors from the underlying stream
     pub async fn recv(&mut self) -> Result<Option<Message>> {
+        let result = self.recv_inner().await;
+        if result.is_err() {
+            self.state = ConnectionState::Closed;
+        }
+        result
+    }
+
+    async fn recv_inner(&mut self) -> Result<Option<Message>> {
         if !self.state.can_receive() {
             return Ok(None);
         }
 
-        loop {
-            self.sync_validator_extensions();
+        self.sync_validator_extensions();
 
+        loop {
             let frame = match self.codec.read_frame().await {
                 Ok(f) => f,
                 Err(Error::ConnectionClosed(_)) => {
@@ -338,18 +305,10 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Connection<T> {
                         self.current_message_rsv_bits = frame_rsv_bits;
                     }
 
-                    let assembled = match self.assembler.push(frame) {
-                        Ok(v) => v,
-                        Err(e) => {
-                            self.current_message_rsv_bits = 0;
-                            return Err(e);
-                        }
-                    };
-
-                    if let Some(assembled) = assembled {
-                        let rsv_bits = self.current_message_rsv_bits;
-                        self.current_message_rsv_bits = 0;
-                        return Ok(Some(self.assembled_to_message(assembled, rsv_bits)?));
+                    if let Some(assembled) = self.assembler.push(frame)? {
+                        let rsv_bits = std::mem::take(&mut self.current_message_rsv_bits);
+                        let message = self.assembled_to_message(assembled, rsv_bits)?;
+                        return Ok(Some(message));
                     }
                 }
             }
@@ -438,6 +397,13 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Connection<T> {
         } else {
             assembled.payload
         };
+
+        // Enforce the connection message limit on the final (possibly
+        // decompressed) payload, not just on the compressed wire payload.
+        self.codec
+            .config()
+            .limits
+            .check_message_size(payload.len())?;
 
         match assembled.opcode {
             OpCode::Text => {
@@ -700,6 +666,19 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_send_close_message_transitions_state() {
+        let stream = MockStream::new(vec![]);
+        let mut conn = Connection::new(stream, Role::Server, Config::server());
+
+        conn.send(Message::Close(None)).await.unwrap();
+        assert_eq!(conn.state(), ConnectionState::Closing);
+        assert!(matches!(
+            conn.send(Message::text("after close")).await,
+            Err(Error::ConnectionClosed(_))
+        ));
+    }
+
+    #[tokio::test]
     async fn test_send_after_close_fails() {
         let stream = MockStream::new(vec![]);
         let mut conn = Connection::new(stream, Role::Server, Config::server());
@@ -798,6 +777,169 @@ mod tests {
 
         let msg = conn.recv().await.unwrap().unwrap();
         assert!(matches!(msg, Message::Text(ref s) if s == "Hello"));
+    }
+
+    #[cfg(feature = "compression")]
+    #[tokio::test]
+    async fn test_recv_compressed_text_after_decompression() {
+        use crate::extensions::Extension as _;
+        use crate::extensions::deflate::{DeflateConfig, DeflateExtension};
+
+        let text = "Hello compressed WebSocket! ".repeat(1000);
+        let mut client_ext = DeflateExtension::client(DeflateConfig::default());
+        client_ext.negotiate(&[]).unwrap();
+        let mut frame = Frame::text(text.clone().into_bytes());
+        client_ext.encode(&mut frame).unwrap();
+        assert!(frame.rsv1);
+
+        let mut wire = vec![0u8; frame.wire_size(true)];
+        let n = frame.write(&mut wire, Some([0; 4])).unwrap();
+        wire.truncate(n);
+
+        let mut registry = ExtensionRegistry::new();
+        registry
+            .add(Box::new(DeflateExtension::server(DeflateConfig::default())))
+            .unwrap();
+        registry
+            .configure(&[ExtensionOffer::parse("permessage-deflate").unwrap()])
+            .unwrap();
+        let stream = MockStream::new(wire);
+        let mut conn =
+            Connection::with_extensions(stream, Role::Server, Config::server(), registry);
+
+        let msg = conn.recv().await.unwrap().unwrap();
+        assert!(matches!(msg, Message::Text(ref s) if *s == text));
+    }
+
+    #[cfg(feature = "compression")]
+    #[tokio::test]
+    async fn test_recv_compressed_message_at_exact_limit() {
+        use crate::config::Limits;
+        use crate::extensions::Extension as _;
+        use crate::extensions::deflate::{DeflateConfig, DeflateExtension};
+
+        let mut seed = 0x1234_5678u64;
+        let data: Vec<u8> = (0..262_144)
+            .map(|_| {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                seed as u8
+            })
+            .collect();
+
+        let mut client_ext = DeflateExtension::client(DeflateConfig::default());
+        client_ext.negotiate(&[]).unwrap();
+        let mut frame = Frame::binary(data.clone());
+        client_ext.encode(&mut frame).unwrap();
+        assert!(frame.payload().len() > data.len());
+
+        let mut wire = vec![0u8; frame.wire_size(true)];
+        let n = frame.write(&mut wire, Some([0; 4])).unwrap();
+        wire.truncate(n);
+
+        let mut registry = ExtensionRegistry::new();
+        registry
+            .add(Box::new(DeflateExtension::server(DeflateConfig::default())))
+            .unwrap();
+        registry
+            .configure(&[ExtensionOffer::parse("permessage-deflate").unwrap()])
+            .unwrap();
+        let limits = Limits::new(1024 * 1024, 262_144, 128, 8192);
+        let config = Config::server().with_limits(limits);
+        let stream = MockStream::new(wire);
+        let mut conn = Connection::with_extensions(stream, Role::Server, config, registry);
+
+        let msg = conn.recv().await.unwrap().unwrap();
+        assert!(matches!(msg, Message::Binary(ref b) if b.as_ref() == data.as_slice()));
+    }
+
+    #[cfg(feature = "compression")]
+    #[tokio::test]
+    async fn test_recv_enforces_message_limit_after_decompression() {
+        use crate::extensions::Extension as _;
+        use crate::extensions::deflate::{DeflateConfig, DeflateExtension};
+
+        let block: Vec<u8> = {
+            let mut seed = 0x1234_5678u64;
+            (0..4096)
+                .map(|_| {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 7;
+                    seed ^= seed << 17;
+                    seed as u8
+                })
+                .collect()
+        };
+        let mut data = Vec::new();
+        for _ in 0..70 {
+            data.extend_from_slice(&block);
+        }
+
+        let mut client_ext = DeflateExtension::client(DeflateConfig::default());
+        client_ext.negotiate(&[]).unwrap();
+        let mut frame = Frame::binary(data);
+        client_ext.encode(&mut frame).unwrap();
+        assert!(frame.payload().len() < 64 * 1024);
+
+        let mut wire = vec![0u8; frame.wire_size(true)];
+        let n = frame.write(&mut wire, Some([0; 4])).unwrap();
+        wire.truncate(n);
+
+        let mut registry = ExtensionRegistry::new();
+        registry
+            .add(Box::new(DeflateExtension::server(DeflateConfig::default())))
+            .unwrap();
+        registry
+            .configure(&[ExtensionOffer::parse("permessage-deflate").unwrap()])
+            .unwrap();
+        let config = Config::server().with_limits(crate::config::Limits::embedded());
+        let stream = MockStream::new(wire);
+        let mut conn = Connection::with_extensions(stream, Role::Server, config, registry);
+
+        let result = conn.recv().await;
+        assert!(matches!(result, Err(Error::MessageTooLarge { .. })));
+    }
+
+    #[cfg(feature = "compression")]
+    #[tokio::test]
+    async fn test_recv_fragmented_compressed_invalid_utf8_rejected() {
+        use crate::extensions::Extension as _;
+        use crate::extensions::deflate::{DeflateConfig, DeflateExtension};
+
+        let mut client_ext = DeflateExtension::client(DeflateConfig::default());
+        client_ext.negotiate(&[]).unwrap();
+        let mut compressed = Frame::new(true, OpCode::Text, vec![0xF0, 0x28, 0x8C, 0x28]);
+        client_ext.encode(&mut compressed).unwrap();
+        let payload = compressed.into_payload_bytes();
+        assert!(payload.len() >= 2);
+        let split = payload.len() / 2;
+
+        let mut first = Frame::new(false, OpCode::Text, payload[..split].to_vec());
+        first.rsv1 = true;
+        let second = Frame::new(true, OpCode::Continuation, payload[split..].to_vec());
+
+        let mut wire = Vec::new();
+        for frame in [&first, &second] {
+            let mut buf = vec![0u8; frame.wire_size(true)];
+            let n = frame.write(&mut buf, Some([0; 4])).unwrap();
+            wire.extend_from_slice(&buf[..n]);
+        }
+
+        let mut registry = ExtensionRegistry::new();
+        registry
+            .add(Box::new(DeflateExtension::server(DeflateConfig::default())))
+            .unwrap();
+        registry
+            .configure(&[ExtensionOffer::parse("permessage-deflate").unwrap()])
+            .unwrap();
+        let stream = MockStream::new(wire);
+        let mut conn =
+            Connection::with_extensions(stream, Role::Server, Config::server(), registry);
+
+        let result = conn.recv().await;
+        assert!(matches!(result, Err(Error::InvalidUtf8)));
+        assert_eq!(conn.state(), ConnectionState::Closed);
     }
 
     #[tokio::test]

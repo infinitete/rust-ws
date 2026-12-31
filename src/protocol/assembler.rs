@@ -7,6 +7,21 @@ use crate::error::{Error, Result};
 use crate::protocol::utf8::Utf8Validator;
 use crate::protocol::{Frame, OpCode};
 
+/// Allowance for extension-transformed (for example compressed) wire payloads
+/// whose encoded representation can be slightly larger than the decoded
+/// message due to framing overhead.
+///
+/// The decoded message is checked again against `Limits::max_message_size`
+/// after extension decoding.
+const EXTENSION_WIRE_OVERHEAD_DIVISOR: usize = 1024;
+const EXTENSION_WIRE_OVERHEAD_MIN: usize = 64;
+
+fn max_transformed_message_size(max_message_size: usize) -> usize {
+    let wire_allowance = (max_message_size / EXTENSION_WIRE_OVERHEAD_DIVISOR)
+        .saturating_add(EXTENSION_WIRE_OVERHEAD_MIN);
+    max_message_size.saturating_add(wire_allowance)
+}
+
 /// Reassembles fragmented WebSocket messages.
 ///
 /// Handles message fragmentation per RFC 6455, including UTF-8 validation
@@ -20,6 +35,11 @@ pub struct MessageAssembler {
     config: Config,
     /// RSV1 from first frame (RFC 7692: compression flag)
     first_frame_rsv1: bool,
+    /// Whether RSV1-transformed messages may exceed `max_message_size` by the
+    /// bounded wire allowance. Disabled by default so direct callers keep
+    /// strict limit enforcement; `Connection` enables it when extensions are
+    /// negotiated and validates the decoded payload against the exact limit.
+    allow_extension_wire_overhead: bool,
 }
 
 impl MessageAssembler {
@@ -33,7 +53,22 @@ impl MessageAssembler {
             utf8_validator: None,
             config,
             first_frame_rsv1: false,
+            allow_extension_wire_overhead: false,
         }
+    }
+
+    /// Enable the bounded wire overhead allowance for RSV1-transformed frames.
+    ///
+    /// When enabled, RSV1 frames may exceed `Limits::max_message_size` by a
+    /// small bounded overhead while assembling, because extension-encoded
+    /// (for example deflate-compressed) payloads can be slightly larger than
+    /// the decoded message. Callers must validate the decoded payload against
+    /// `Limits::max_message_size`, for example with `Limits::check_message_size`.
+    ///
+    /// Disabled by default. `Connection` enables it only when a negotiated
+    /// extension uses RSV bits and performs the post-decode size check itself.
+    pub fn set_allow_extension_wire_overhead(&mut self, allow: bool) {
+        self.allow_extension_wire_overhead = allow;
     }
 
     /// Add a frame to the message being assembled.
@@ -67,8 +102,13 @@ impl MessageAssembler {
             self.opcode = Some(frame.opcode);
             self.first_frame_rsv1 = frame.rsv1;
 
-            if frame.opcode == OpCode::Text {
+            // A compressed text message (RSV1 set on the first frame) must be
+            // decompressed before UTF-8 validation; the final payload is
+            // validated after extension decoding.
+            if frame.opcode == OpCode::Text && !frame.rsv1 {
                 self.utf8_validator = Some(Utf8Validator::new());
+            } else {
+                self.utf8_validator = None;
             }
         }
 
@@ -76,8 +116,18 @@ impl MessageAssembler {
             .limits
             .check_fragment_count(self.fragment_count + 1)?;
 
-        let new_size = self.total_size + frame.payload().len();
-        self.config.limits.check_message_size(new_size)?;
+        let new_size = self.total_size.saturating_add(frame.payload().len());
+        if self.allow_extension_wire_overhead && self.first_frame_rsv1 {
+            let max_wire = max_transformed_message_size(self.config.limits.max_message_size);
+            if new_size > max_wire {
+                return Err(Error::MessageTooLarge {
+                    size: new_size,
+                    max: max_wire,
+                });
+            }
+        } else {
+            self.config.limits.check_message_size(new_size)?;
+        }
 
         if let Some(ref mut validator) = self.utf8_validator {
             validator.validate(frame.payload(), frame.fin)?;
@@ -104,7 +154,7 @@ impl MessageAssembler {
 
         // Multi-frame: accumulate in buffer
         if self.fragment_count == 0 && !frame.fin {
-            self.buffer.reserve(frame.payload().len() * 4);
+            self.buffer.reserve(frame.payload().len());
         }
 
         self.buffer.extend_from_slice(frame.payload());
@@ -273,6 +323,28 @@ mod tests {
         let result = assembler.push(frame);
 
         assert!(matches!(result, Err(Error::MessageTooLarge { .. })));
+    }
+
+    #[test]
+    fn test_rsv1_wire_allowance_is_opt_in() {
+        let mut frame = Frame::binary(vec![0u8; 101]);
+        frame.rsv1 = true;
+
+        let mut strict = MessageAssembler::new(small_limits_config());
+        let result = strict.push(frame.clone());
+        assert!(matches!(
+            result,
+            Err(Error::MessageTooLarge {
+                size: 101,
+                max: 100
+            })
+        ));
+
+        let mut allowing = MessageAssembler::new(small_limits_config());
+        allowing.set_allow_extension_wire_overhead(true);
+        let msg = allowing.push(frame).unwrap().unwrap();
+        assert_eq!(msg.payload.len(), 101);
+        assert!(msg.rsv1);
     }
 
     #[test]

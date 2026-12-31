@@ -5,7 +5,7 @@
 
 use rsws::{Config, Connection, HandshakeRequest, HandshakeResponse, Message, Role};
 use std::error::Error;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 
 const ADDR: &str = "127.0.0.1:9001";
@@ -28,37 +28,24 @@ async fn main() -> Result<(), Box<dyn Error>> {
     }
 }
 
-async fn handle_connection(mut stream: TcpStream) -> Result<(), Box<dyn Error + Send + Sync>> {
-    // Step 1: Read HTTP upgrade request
-    let mut reader = BufReader::new(&mut stream);
-    let mut request_bytes = Vec::new();
-
-    loop {
-        let mut line = String::new();
-        reader.read_line(&mut line).await?;
-        request_bytes.extend_from_slice(line.as_bytes());
-        if line == "\r\n" {
-            break;
-        }
-    }
-
-    // Step 2: Parse and validate handshake request
-    let request = HandshakeRequest::parse(&request_bytes)?;
+async fn handle_connection(stream: TcpStream) -> Result<(), Box<dyn Error + Send + Sync>> {
+    // Step 1: Wrap stream and read/validate handshake with bounded size.
+    let mut reader = BufReader::new(stream);
     let config = Config::server();
-    request.validate_with_config(&config)?;
+    let request = HandshakeRequest::read(&mut reader, &config).await?;
     println!("  Handshake request for path: {}", request.path);
 
-    // Step 3: Generate and send handshake response
+    // Step 2: Generate and send handshake response
     let response = HandshakeResponse::from_request(&request);
     let mut response_bytes = Vec::new();
-    let _ = response.write(&mut response_bytes);
-    stream.write_all(&response_bytes).await?;
+    response.write(&mut response_bytes)?;
+    reader.write_all(&response_bytes).await?;
     println!("  Handshake complete");
 
-    // Step 4: Create WebSocket connection
-    let mut conn = Connection::new(stream, Role::Server, config);
+    // Step 3: Create WebSocket connection (preserves any bytes read ahead).
+    let mut conn = Connection::new(reader, Role::Server, config);
 
-    // Step 5: Echo loop - handle messages
+    // Step 4: Echo loop - handle messages
     while conn.is_open() {
         match conn.recv().await? {
             Some(Message::Text(text)) => {

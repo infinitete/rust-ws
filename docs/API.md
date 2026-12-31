@@ -24,9 +24,11 @@ pub use config::{Config, Limits};
 pub use connection::{Connection, ConnectionState, Role};
 pub use error::{Error, Result};
 pub use message::{CloseCode, CloseFrame, Message};
-pub use protocol::{HandshakeRequest, HandshakeResponse, OpCode, WS_GUID, compute_accept_key};
+pub use protocol::{
+    HandshakeRequest, HandshakeResponse, OpCode, WS_GUID, compute_accept_key, generate_key,
+};
 pub use codec::WebSocketCodec;  // feature = "async-tokio"
-pub mod tls;                     // feature = "tls-rustls"
+pub mod tls;                    // feature = "tls-rustls" or "tls-native"
 ```
 
 ---
@@ -213,15 +215,24 @@ frame.write(&mut buffer, mask_key)?;
 ### Handshake
 
 ```rust
-use rsws::{HandshakeRequest, HandshakeResponse, compute_accept_key};
+use rsws::{Config, HandshakeRequest, HandshakeResponse, compute_accept_key};
 
-// Parse client request
-let request = HandshakeRequest::parse(&buffer)?;
-request.validate()?;
+let config = Config::server();
 
-// Create server response
+// Server: read, parse, and validate a request with bounded I/O.
+// Any bytes read after the header terminator remain buffered in `reader`.
+let request = HandshakeRequest::read(&mut reader, &config).await?;
+
+// Or parse and validate an in-memory buffer against config limits.
+let request = HandshakeRequest::parse_with_config(&buffer, &config)?;
+
+// Create server response (use `from_request_with_protocol` to select a supported subprotocol).
 let response = HandshakeResponse::from_request(&request);
 response.write(&mut buffer)?;
+
+// Client: read and verify the response with a bounded size limit.
+let response = HandshakeResponse::read(&mut reader, config.limits.max_handshake_size).await?;
+response.verify(&key)?;
 
 // Compute Sec-WebSocket-Accept
 let accept = compute_accept_key(client_key);

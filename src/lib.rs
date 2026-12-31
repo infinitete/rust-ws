@@ -45,7 +45,7 @@ pub use protocol::{
 #[cfg(feature = "async-tokio")]
 pub use codec::WebSocketCodec;
 
-#[cfg(feature = "tls-rustls")]
+#[cfg(any(feature = "tls-rustls", feature = "tls-native"))]
 pub mod tls;
 
 #[cfg(test)]

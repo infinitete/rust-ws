@@ -1,8 +1,7 @@
-use std::fs::File;
-use std::io::BufReader;
 use std::path::Path;
 use std::sync::Arc;
 
+use rustls::pki_types::pem::{Error as PemError, PemObject};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_rustls::rustls::{ClientConfig, ServerConfig};
@@ -144,12 +143,25 @@ impl TlsAcceptor {
     }
 }
 
-pub fn load_certs_from_file(path: &Path) -> Result<Vec<CertificateDer<'static>>, TlsError> {
-    let file = File::open(path)?;
-    let mut reader = BufReader::new(file);
+fn map_pem_error(error: PemError) -> TlsError {
+    match error {
+        PemError::Io(io_error) => TlsError::Io(io_error),
+        other => TlsError::Configuration(other.to_string()),
+    }
+}
 
-    let certs: Vec<CertificateDer<'static>> =
-        rustls_pemfile::certs(&mut reader).collect::<Result<Vec<_>, _>>()?;
+/// Load all PEM-encoded certificates from a file.
+///
+/// # Errors
+///
+/// Returns [`TlsError::Io`] if the file cannot be read,
+/// [`TlsError::Configuration`] if the PEM data is malformed, or
+/// [`TlsError::NoCertificatesFound`] if the file contains no certificates.
+pub fn load_certs_from_file(path: &Path) -> Result<Vec<CertificateDer<'static>>, TlsError> {
+    let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_file_iter(path)
+        .map_err(map_pem_error)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(map_pem_error)?;
 
     if certs.is_empty() {
         return Err(TlsError::NoCertificatesFound);
@@ -158,20 +170,19 @@ pub fn load_certs_from_file(path: &Path) -> Result<Vec<CertificateDer<'static>>,
     Ok(certs)
 }
 
+/// Load a PEM-encoded private key from a file.
+///
+/// # Errors
+///
+/// Returns [`TlsError::Io`] if the file cannot be read,
+/// [`TlsError::Configuration`] if the PEM data is malformed, or
+/// [`TlsError::NoPrivateKeyFound`] if the file contains no private key.
 pub fn load_private_key_from_file(path: &Path) -> Result<PrivateKeyDer<'static>, TlsError> {
-    let file = File::open(path)?;
-    let mut reader = BufReader::new(file);
-
-    for item in rustls_pemfile::read_all(&mut reader) {
-        match item? {
-            rustls_pemfile::Item::Pkcs1Key(key) => return Ok(PrivateKeyDer::Pkcs1(key)),
-            rustls_pemfile::Item::Pkcs8Key(key) => return Ok(PrivateKeyDer::Pkcs8(key)),
-            rustls_pemfile::Item::Sec1Key(key) => return Ok(PrivateKeyDer::Sec1(key)),
-            _ => continue,
-        }
+    match PrivateKeyDer::from_pem_file(path) {
+        Ok(key) => Ok(key),
+        Err(PemError::NoItemsFound) => Err(TlsError::NoPrivateKeyFound),
+        Err(error) => Err(map_pem_error(error)),
     }
-
-    Err(TlsError::NoPrivateKeyFound)
 }
 
 #[cfg(test)]

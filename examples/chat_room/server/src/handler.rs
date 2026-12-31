@@ -1,41 +1,29 @@
 use rsws::{Config, Connection, HandshakeRequest, HandshakeResponse, Message, Role};
 use std::error::Error;
 use std::time::{SystemTime, UNIX_EPOCH};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 
 use crate::room::ChatRoom;
 use crate::types::{ClientMessage, ServerMessage};
 
 pub async fn handle_connection(
-    mut stream: TcpStream,
+    stream: TcpStream,
     room: ChatRoom,
     addr: std::net::SocketAddr,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
-    let mut reader = BufReader::new(&mut stream);
-    let mut request_bytes = Vec::new();
-
-    loop {
-        let mut line = String::new();
-        reader.read_line(&mut line).await?;
-        request_bytes.extend_from_slice(line.as_bytes());
-        if line == "\r\n" {
-            break;
-        }
-    }
-
-    let request = HandshakeRequest::parse(&request_bytes)?;
+    let mut reader = BufReader::new(stream);
     let config = Config::server();
-    request.validate_with_config(&config)?;
+    let request = HandshakeRequest::read(&mut reader, &config).await?;
 
     let response = HandshakeResponse::from_request(&request);
     let mut response_bytes = Vec::new();
-    let _ = response.write(&mut response_bytes);
-    stream.write_all(&response_bytes).await?;
+    response.write(&mut response_bytes)?;
+    reader.write_all(&response_bytes).await?;
 
     println!("  [{}] Handshake complete", addr);
 
-    let mut conn = Connection::new(stream, Role::Server, config);
+    let mut conn = Connection::new(reader, Role::Server, config);
 
     let mut username: Option<String> = None;
     let mut rx = room.subscribe();

@@ -221,9 +221,9 @@ Config::client()  // Mask all outgoing frames
 
 ## Dependencies
 
-Core: `thiserror`, `sha1`, `base64`
-Async: `tokio`, `bytes`, `futures-core`
-TLS: `tokio-rustls` / `native-tls`
+Core: `thiserror`, `sha1`, `base64`, `subtle`, `getrandom`, `bytes`
+Async: `tokio`
+TLS: `tokio-rustls` / `native-tls` (PEM loading via `rustls-pki-types`)
 Dev: `proptest`, `criterion`, `rcgen`
 
 ## Performance Notes

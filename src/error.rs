@@ -110,7 +110,7 @@ pub enum Error {
     #[error("Invalid extension: {0}")]
     InvalidExtension(String),
 
-    /// Invalid HTTP header value (contains CR or LF).
+    /// Invalid HTTP header value (contains invalid control or token characters).
     #[error("Invalid header value in {header}: {reason}")]
     InvalidHeaderValue {
         /// The header name.

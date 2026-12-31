@@ -1,4 +1,4 @@
-use bytes::{BufMut, BytesMut};
+use bytes::BytesMut;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use crate::config::Config;
@@ -6,6 +6,7 @@ use crate::connection::Role;
 use crate::error::{Error, Result};
 use crate::protocol::Frame;
 use crate::protocol::OpCode;
+use crate::protocol::frame::{parse_payload_length, validate_control_frame};
 use crate::protocol::mask::apply_mask_simd;
 use crate::protocol::validation::FrameValidator;
 
@@ -78,37 +79,14 @@ impl<T: AsyncRead + AsyncWrite + Unpin> WebSocketCodec<T> {
                 let payload_len_initial = byte1 & 0x7F;
 
                 // Calculate payload length and base header length from the wire prefix.
-                let payload_and_header = match payload_len_initial {
-                    0..=125 => Some((payload_len_initial as usize, 2usize)),
-                    126 if self.read_buf.len() >= 4 => Some((
-                        u16::from_be_bytes([self.read_buf[2], self.read_buf[3]]) as usize,
-                        4usize,
-                    )),
-                    127 if self.read_buf.len() >= 10 => {
-                        let len_u64 = u64::from_be_bytes([
-                            self.read_buf[2],
-                            self.read_buf[3],
-                            self.read_buf[4],
-                            self.read_buf[5],
-                            self.read_buf[6],
-                            self.read_buf[7],
-                            self.read_buf[8],
-                            self.read_buf[9],
-                        ]);
-                        let len = usize::try_from(len_u64).map_err(|_| {
-                            Error::PayloadTooLargeForPlatform {
-                                size: len_u64,
-                                max: usize::MAX as u64,
-                            }
-                        })?;
-                        Some((len, 10usize))
-                    }
-                    _ => None,
-                };
-
-                if let Some((payload_len, base_header_len)) = payload_and_header {
+                if let Some((payload_len, base_header_len)) =
+                    parse_payload_length(payload_len_initial, &self.read_buf)?
+                {
                     self.validator
                         .validate_incoming(masked, rsv1, rsv2, rsv3, payload_len)?;
+
+                    // Reject control frame violations before buffering the payload.
+                    validate_control_frame(fin, opcode, payload_len, rsv1, rsv2, rsv3)?;
 
                     let header_len = base_header_len + if masked { 4 } else { 0 };
                     if self.read_buf.len() >= header_len {
@@ -153,21 +131,10 @@ impl<T: AsyncRead + AsyncWrite + Unpin> WebSocketCodec<T> {
 
             self.read_buf.reserve(4096);
 
-            // SAFETY: `chunk_mut()` returns uninitialized memory as `UninitSlice`.
-            // We create a raw slice to pass to `read()`, which only writes to it.
-            // We only advance by the exact number of bytes `read()` reports writing.
-            let buf = self.read_buf.chunk_mut();
-            let buf_slice =
-                unsafe { std::slice::from_raw_parts_mut(buf.as_mut_ptr(), buf.len().min(4096)) };
-
-            let n = self.io.read(buf_slice).await?;
+            let n = self.io.read_buf(&mut self.read_buf).await?;
             if n == 0 {
                 return Err(Error::ConnectionClosed(None));
             }
-
-            // SAFETY: `read()` guarantees it initialized exactly `n` bytes.
-            // We advance by `n` to mark those bytes as part of the buffer.
-            unsafe { self.read_buf.advance_mut(n) };
 
             // Shrink buffer if it's significantly oversized to prevent memory bloat
             if self.read_buf.capacity() > self.read_buf.len() * 4
@@ -466,6 +433,38 @@ mod tests {
 
         let result2 = codec.read_frame().await;
         assert!(matches!(result2, Err(Error::ReservedOpcode(0x03))));
+    }
+
+    #[tokio::test]
+    async fn test_rejects_non_minimal_payload_length() {
+        let data = vec![0x82, 0x7e, 0x00, 0x01, b'A'];
+        let stream = MockStream::new(data);
+        let mut codec = WebSocketCodec::new(stream, Role::Client, Config::client());
+
+        let result = codec.read_frame().await;
+        assert!(matches!(result, Err(Error::InvalidFrame(_))));
+    }
+
+    #[tokio::test]
+    async fn test_rejects_oversized_control_frame_before_payload_buffered() {
+        // FIN=1, Ping, masked, 16-bit length 126; intentionally no payload bytes.
+        let data = vec![0x89, 0xFE, 0x00, 0x7E];
+        let stream = MockStream::new(data);
+        let mut codec = WebSocketCodec::new(stream, Role::Server, Config::server());
+
+        let result = codec.read_frame().await;
+        assert!(matches!(result, Err(Error::ControlFrameTooLarge(126))));
+    }
+
+    #[tokio::test]
+    async fn test_rejects_fragmented_control_frame_before_payload_buffered() {
+        // FIN=0, Ping, masked, length 1; intentionally no mask key or payload.
+        let data = vec![0x09, 0x81];
+        let stream = MockStream::new(data);
+        let mut codec = WebSocketCodec::new(stream, Role::Server, Config::server());
+
+        let result = codec.read_frame().await;
+        assert!(matches!(result, Err(Error::FragmentedControlFrame)));
     }
 
     #[tokio::test]

@@ -290,7 +290,8 @@ pub struct Config {
 
     /// Allowed origins for CSWSH protection.
     ///
-    /// If `Some`, only connections from these origins are allowed.
+    /// If `Some`, an Origin header must be present and match one of these values;
+    /// an empty list requires an Origin header but accepts any value.
     /// If `None`, origin validation is disabled (not recommended for production).
     /// Default: None
     pub allowed_origins: Option<Vec<String>>,

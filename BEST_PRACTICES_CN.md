@@ -179,15 +179,15 @@ let config = Config::server()
 
 使用 `compression` 功能时，rsws 可防止解压缩炸弹攻击：
 
-- **最大解压比率**: 100:1（可配置）
-- **最大解压大小**: 64 MB（可通过 `DeflateConfig` 配置）
+- **最大解压大小**: 默认 64 MB（可通过 `DeflateConfig` 配置），并受连接的 `Limits::max_message_size` 约束
+- **输出硬限制**: 解压输出超过限制时立即返回 `MessageTooLarge`
 
 ```rust
-use rsws::extensions::DeflateConfig;
+use rsws::extensions::deflate::DeflateConfig;
 
 // 自定义解压限制
-let deflate_config = DeflateConfig::default();
-// deflate_config.max_decompressed_size = 32 * 1024 * 1024;  // 32 MB
+let mut deflate_config = DeflateConfig::default();
+deflate_config.max_decompressed_size = 32 * 1024 * 1024;  // 32 MB
 ```
 
 ### 帧掩码

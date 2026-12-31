@@ -179,15 +179,15 @@ let config = Config::server()
 
 When using the `compression` feature, rsws protects against decompression bomb attacks:
 
-- **Max decompression ratio**: 100:1 (configurable)
-- **Max decompressed size**: 64 MB (configurable via `DeflateConfig`)
+- **Max decompressed size**: 64 MB by default (configurable via `DeflateConfig`), clamped to the connection's `Limits::max_message_size`
+- **Hard output limit**: decompression fails with `MessageTooLarge` as soon as output exceeds the configured limit
 
 ```rust
-use rsws::extensions::DeflateConfig;
+use rsws::extensions::deflate::DeflateConfig;
 
 // Custom decompression limits
-let deflate_config = DeflateConfig::default();
-// deflate_config.max_decompressed_size = 32 * 1024 * 1024;  // 32 MB
+let mut deflate_config = DeflateConfig::default();
+deflate_config.max_decompressed_size = 32 * 1024 * 1024;  // 32 MB
 ```
 
 ### Frame Masking

@@ -12,14 +12,10 @@ fn main() {
 
 #[cfg(feature = "tls-rustls")]
 mod inner {
-    use rsws::tls::TlsConnector;
-    use rsws::{
-        CloseCode, Config, Connection, HandshakeResponse, Message, Role, compute_accept_key,
-    };
-    use rustls::ClientConfig;
+    use rsws::tls::{TlsConnector, client_config_with_native_roots};
+    use rsws::{CloseCode, Config, Connection, HandshakeResponse, Message, Role, generate_key};
     use std::error::Error;
-    use std::sync::Arc;
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::io::{AsyncWriteExt, BufReader};
     use tokio::net::TcpStream;
 
     const WSS_HOST: &str = "echo.websocket.org";
@@ -30,13 +26,15 @@ mod inner {
 
         let tcp_stream = TcpStream::connect((WSS_HOST, WSS_PORT)).await?;
 
-        let tls_config = build_tls_config()?;
-        let connector = TlsConnector::new(Arc::new(tls_config));
-        let mut tls_stream = connector.connect(WSS_HOST, tcp_stream).await?;
+        let tls_config = client_config_with_native_roots()?;
+        let connector = TlsConnector::new(tls_config);
+        let tls_stream = connector.connect(WSS_HOST, tcp_stream).await?;
+        let mut reader = BufReader::new(tls_stream);
+        let config = Config::client();
 
         println!("TLS connection established");
 
-        let key = base64_encode_random_key();
+        let key = generate_key();
         let request = format!(
             "GET / HTTP/1.1\r\n\
              Host: {}\r\n\
@@ -47,28 +45,14 @@ mod inner {
              \r\n",
             WSS_HOST, key
         );
-        tls_stream.write_all(request.as_bytes()).await?;
+        reader.write_all(request.as_bytes()).await?;
 
-        let mut reader = BufReader::new(&mut tls_stream);
-        let mut response_bytes = Vec::new();
-        loop {
-            let mut line = String::new();
-            reader.read_line(&mut line).await?;
-            response_bytes.extend_from_slice(line.as_bytes());
-            if line == "\r\n" {
-                break;
-            }
-        }
-
-        let response = HandshakeResponse::parse(&response_bytes)?;
-        let expected_accept = compute_accept_key(&key);
-        if response.accept != expected_accept {
-            return Err("Invalid Sec-WebSocket-Accept".into());
-        }
+        let response =
+            HandshakeResponse::read(&mut reader, config.limits.max_handshake_size).await?;
+        response.verify(&key)?;
         println!("WebSocket handshake complete");
 
-        let config = Config::client();
-        let mut conn = Connection::new(tls_stream, Role::Client, config);
+        let mut conn = Connection::new(reader, Role::Client, config);
 
         let message = "Hello from wss client!";
         println!("Sending: {}", message);
@@ -94,33 +78,6 @@ mod inner {
 
         println!("Done");
         Ok(())
-    }
-
-    fn build_tls_config() -> Result<ClientConfig, Box<dyn Error>> {
-        let root_store =
-            rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-
-        let config = ClientConfig::builder()
-            .with_root_certificates(root_store)
-            .with_no_client_auth();
-
-        Ok(config)
-    }
-
-    fn base64_encode_random_key() -> String {
-        use std::time::{SystemTime, UNIX_EPOCH};
-
-        let seed = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-
-        let mut bytes = [0u8; 16];
-        for (i, b) in bytes.iter_mut().enumerate() {
-            *b = ((seed >> (i * 4)) & 0xFF) as u8;
-        }
-
-        base64::Engine::encode(&base64::engine::general_purpose::STANDARD, bytes)
     }
 }
 

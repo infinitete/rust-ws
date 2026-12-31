@@ -1,16 +1,15 @@
-use rsws::{CloseCode, Config, Connection, HandshakeResponse, Message, Role, compute_accept_key};
+use rsws::{CloseCode, Config, Connection, HandshakeResponse, Message, Role, generate_key};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 use tokio::time::timeout;
 
 const HANDSHAKE_TIMEOUT_SECS: u64 = 10;
-const MAX_HEADER_SIZE: usize = 8192;
 const DEFAULT_CONNECT_TIMEOUT_SECS: u64 = 30;
 
 struct ClientMetrics {
@@ -401,9 +400,10 @@ async fn run_client(
     .map_err(|_| "Connection timeout")?
     .map_err(|e| format!("Connection failed: {}", e))?;
 
-    let mut stream = stream;
+    let mut reader = BufReader::new(stream);
+    let ws_config = Config::client();
 
-    let key = generate_websocket_key(client_id);
+    let key = generate_key();
     let request = format!(
         "GET / HTTP/1.1\r\n\
          Host: {}\r\n\
@@ -414,43 +414,19 @@ async fn run_client(
          \r\n",
         config.server_addr, key
     );
-    stream.write_all(request.as_bytes()).await?;
+    reader.write_all(request.as_bytes()).await?;
 
-    let mut reader = BufReader::new(&mut stream);
-    let mut response_bytes = Vec::new();
-
-    let handshake_result = timeout(Duration::from_secs(HANDSHAKE_TIMEOUT_SECS), async {
-        loop {
-            let mut line = String::new();
-            reader.read_line(&mut line).await?;
-            response_bytes.extend_from_slice(line.as_bytes());
-            if response_bytes.len() > MAX_HEADER_SIZE {
-                return Err("Header too large".into());
-            }
-            if line == "\r\n" {
-                break;
-            }
-        }
-        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
-    })
-    .await;
-
-    match handshake_result {
-        Ok(Ok(())) => {}
-        Ok(Err(e)) => return Err(e),
-        Err(_) => return Err("Handshake timeout".into()),
-    }
-
-    let response = HandshakeResponse::parse(&response_bytes)?;
-    let expected_accept = compute_accept_key(&key);
-    if response.accept != expected_accept {
-        return Err("Invalid Sec-WebSocket-Accept".into());
-    }
+    let response = timeout(
+        Duration::from_secs(HANDSHAKE_TIMEOUT_SECS),
+        HandshakeResponse::read(&mut reader, ws_config.limits.max_handshake_size),
+    )
+    .await
+    .map_err(|_| "Handshake timeout")??;
+    response.verify(&key)?;
 
     metrics.connection_success();
 
-    let ws_config = Config::client();
-    let mut conn = Connection::new(stream, Role::Client, ws_config);
+    let mut conn = Connection::new(reader, Role::Client, ws_config);
 
     let payload: String = (0..config.message_size)
         .map(|i| (b'a' + (i % 26) as u8) as char)
@@ -489,20 +465,6 @@ async fn run_client(
 
     metrics.connection_closed();
     Ok(())
-}
-
-fn generate_websocket_key(seed: usize) -> String {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    let time_seed = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let combined = time_seed.wrapping_add(seed as u128);
-    let mut bytes = [0u8; 16];
-    for (i, b) in bytes.iter_mut().enumerate() {
-        *b = ((combined >> (i * 4)) & 0xFF) as u8;
-    }
-    base64::Engine::encode(&base64::engine::general_purpose::STANDARD, bytes)
 }
 
 #[tokio::main]

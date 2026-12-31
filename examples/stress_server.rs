@@ -3,12 +3,11 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::time::timeout;
 
 const HANDSHAKE_TIMEOUT_SECS: u64 = 10;
-const MAX_HEADER_SIZE: usize = 8192;
 
 struct ServerMetrics {
     connections_total: AtomicU64,
@@ -207,44 +206,25 @@ async fn handle_connection(stream: TcpStream, metrics: Arc<ServerMetrics>) {
 }
 
 async fn handle_connection_inner(
-    mut stream: TcpStream,
+    stream: TcpStream,
     metrics: &ServerMetrics,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let mut reader = BufReader::new(&mut stream);
-    let mut request_bytes = Vec::new();
-
-    let handshake_result = timeout(Duration::from_secs(HANDSHAKE_TIMEOUT_SECS), async {
-        loop {
-            let mut line = String::new();
-            reader.read_line(&mut line).await?;
-            request_bytes.extend_from_slice(line.as_bytes());
-            if request_bytes.len() > MAX_HEADER_SIZE {
-                return Err("Header too large".into());
-            }
-            if line == "\r\n" {
-                break;
-            }
-        }
-        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
-    })
-    .await;
-
-    match handshake_result {
-        Ok(Ok(())) => {}
-        Ok(Err(e)) => return Err(e),
-        Err(_) => return Err("Handshake timeout".into()),
-    }
-
-    let request = HandshakeRequest::parse(&request_bytes)?;
+    let mut reader = BufReader::new(stream);
     let config = Config::server();
-    request.validate_with_config(&config)?;
+
+    let request = timeout(
+        Duration::from_secs(HANDSHAKE_TIMEOUT_SECS),
+        HandshakeRequest::read(&mut reader, &config),
+    )
+    .await
+    .map_err(|_| "Handshake timeout")??;
 
     let response = HandshakeResponse::from_request(&request);
     let mut response_bytes = Vec::new();
-    let _ = response.write(&mut response_bytes);
-    stream.write_all(&response_bytes).await?;
+    response.write(&mut response_bytes)?;
+    reader.write_all(&response_bytes).await?;
 
-    let mut conn = Connection::new(stream, Role::Server, config);
+    let mut conn = Connection::new(reader, Role::Server, config);
 
     while conn.is_open() {
         match conn.recv().await? {

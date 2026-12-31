@@ -11,6 +11,95 @@ use crate::protocol::mask::{apply_mask, apply_mask_simd};
 /// Maximum payload size for control frames (RFC 6455).
 pub const MAX_CONTROL_FRAME_PAYLOAD: usize = 125;
 
+/// Parse the payload-length field of a frame header.
+///
+/// `initial_len` is the 7-bit length prefix from the second header byte.
+/// Returns `Ok(None)` when the buffer does not yet contain the full extended
+/// length field; otherwise returns `(payload_len, base_header_len)`.
+///
+/// # Errors
+///
+/// - `Error::InvalidFrame` for non-minimal length encodings or a 64-bit length
+///   with the most significant bit set
+/// - `Error::PayloadTooLargeForPlatform` if payload length exceeds platform limits
+#[inline]
+pub(crate) fn parse_payload_length(initial_len: u8, buf: &[u8]) -> Result<Option<(usize, usize)>> {
+    if buf.len() < 2 {
+        return Ok(None);
+    }
+
+    match initial_len {
+        0..=125 => Ok(Some((usize::from(initial_len), 2))),
+        126 => {
+            if buf.len() < 4 {
+                return Ok(None);
+            }
+            let len = usize::from(u16::from_be_bytes([buf[2], buf[3]]));
+            if len < 126 {
+                return Err(Error::InvalidFrame(
+                    "Non-minimal 16-bit payload length encoding".into(),
+                ));
+            }
+            Ok(Some((len, 4)))
+        }
+        127 => {
+            if buf.len() < 10 {
+                return Ok(None);
+            }
+            let len_u64 = u64::from_be_bytes([
+                buf[2], buf[3], buf[4], buf[5], buf[6], buf[7], buf[8], buf[9],
+            ]);
+            if len_u64 & (1 << 63) != 0 {
+                return Err(Error::InvalidFrame(
+                    "64-bit payload length must not set the most significant bit".into(),
+                ));
+            }
+            if len_u64 < 65536 {
+                return Err(Error::InvalidFrame(
+                    "Non-minimal 64-bit payload length encoding".into(),
+                ));
+            }
+            let len = usize::try_from(len_u64).map_err(|_| Error::PayloadTooLargeForPlatform {
+                size: len_u64,
+                max: usize::MAX as u64,
+            })?;
+            Ok(Some((len, 10)))
+        }
+        _ => unreachable!(),
+    }
+}
+
+/// Validate RFC 6455 restrictions for control frames.
+///
+/// # Errors
+///
+/// - `Error::FragmentedControlFrame` if a control frame has FIN=0
+/// - `Error::ControlFrameTooLarge` if payload > 125 bytes
+/// - `Error::ReservedBitsSet` if any RSV bit is set
+#[inline]
+pub(crate) fn validate_control_frame(
+    fin: bool,
+    opcode: OpCode,
+    payload_len: usize,
+    rsv1: bool,
+    rsv2: bool,
+    rsv3: bool,
+) -> Result<()> {
+    if !opcode.is_control() {
+        return Ok(());
+    }
+    if !fin {
+        return Err(Error::FragmentedControlFrame);
+    }
+    if payload_len > MAX_CONTROL_FRAME_PAYLOAD {
+        return Err(Error::ControlFrameTooLarge(payload_len));
+    }
+    if rsv1 || rsv2 || rsv3 {
+        return Err(Error::ReservedBitsSet);
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone)]
 struct FrameHeader {
     fin: bool,
@@ -33,6 +122,8 @@ struct FrameHeader {
 /// - `Error::IncompleteFrame` if not enough data is available
 /// - `Error::InvalidOpcode` if the opcode is invalid
 /// - `Error::ReservedOpcode` if a reserved opcode is used
+/// - `Error::InvalidFrame` if an extended payload length uses a non-minimal
+///   encoding or sets the 64-bit most significant bit
 /// - `Error::PayloadTooLargeForPlatform` if payload length exceeds platform limits
 #[inline]
 fn parse_header(buf: &[u8]) -> Result<FrameHeader> {
@@ -58,33 +149,14 @@ fn parse_header(buf: &[u8]) -> Result<FrameHeader> {
     let payload_len_initial = byte1 & 0x7F;
 
     // Calculate header size and payload length
-    let (payload_len, header_size) = match payload_len_initial {
-        0..=125 => (payload_len_initial as usize, 2),
-        126 => {
-            if buf.len() < 4 {
-                return Err(Error::IncompleteFrame {
-                    needed: 4 - buf.len(),
-                });
-            }
-            let len = u16::from_be_bytes([buf[2], buf[3]]) as usize;
-            (len, 4)
+    let (payload_len, header_size) = match parse_payload_length(payload_len_initial, buf)? {
+        Some(length) => length,
+        None => {
+            let needed_header = if payload_len_initial == 126 { 4 } else { 10 };
+            return Err(Error::IncompleteFrame {
+                needed: needed_header - buf.len(),
+            });
         }
-        127 => {
-            if buf.len() < 10 {
-                return Err(Error::IncompleteFrame {
-                    needed: 10 - buf.len(),
-                });
-            }
-            let len_u64 = u64::from_be_bytes([
-                buf[2], buf[3], buf[4], buf[5], buf[6], buf[7], buf[8], buf[9],
-            ]);
-            let len = usize::try_from(len_u64).map_err(|_| Error::PayloadTooLargeForPlatform {
-                size: len_u64,
-                max: usize::MAX as u64,
-            })?;
-            (len, 10)
-        }
-        _ => unreachable!(),
     };
 
     // Calculate mask key offset and total header size
@@ -224,7 +296,12 @@ impl Frame {
     pub fn close(code: Option<u16>, reason: &str) -> Self {
         let payload = if let Some(code) = code {
             let mut data = code.to_be_bytes().to_vec();
-            let max_reason = 123usize.min(reason.len());
+            // Close frame payload is limited to 125 bytes: 2-byte code + max 123 bytes reason.
+            // Never split a multi-byte UTF-8 sequence when truncating.
+            let mut max_reason = 123usize.min(reason.len());
+            while max_reason > 0 && !reason.is_char_boundary(max_reason) {
+                max_reason -= 1;
+            }
             data.extend_from_slice(&reason.as_bytes()[..max_reason]);
             data
         } else {
@@ -291,6 +368,9 @@ impl Frame {
     /// - `Error::IncompleteFrame` if not enough data is available
     /// - `Error::InvalidOpcode` if the opcode is invalid
     /// - `Error::ReservedOpcode` if a reserved opcode is used
+    /// - `Error::InvalidFrame` if an extended payload length uses a non-minimal
+    ///   encoding or sets the 64-bit most significant bit
+    /// - `Error::PayloadTooLargeForPlatform` if payload length exceeds platform limits
     #[inline]
     pub fn parse(buf: &[u8]) -> Result<(Self, usize)> {
         let header = parse_header(buf)?;
@@ -340,6 +420,10 @@ impl Frame {
     /// - `Error::IncompleteFrame` if not enough data is available
     /// - `Error::InvalidOpcode` if the opcode is invalid
     /// - `Error::ReservedOpcode` if a reserved opcode is used
+    /// - `Error::InvalidFrame` if an extended payload length uses a non-minimal
+    ///   encoding or sets the 64-bit most significant bit
+    /// - `Error::PayloadTooLargeForPlatform` if payload length exceeds platform limits
+    /// - `Error::FrameTooLarge` if header length plus payload length overflows
     #[inline]
     pub fn parse_zero_copy(buf: &Bytes) -> Result<(Self, usize)> {
         let header = parse_header(buf)?;
@@ -389,21 +473,14 @@ impl Frame {
     /// - `Error::ControlFrameTooLarge` if control frame payload > 125 bytes
     /// - `Error::ReservedBitsSet` if RSV bits set on control frames
     pub fn validate(&self) -> Result<()> {
-        if self.opcode.is_control() {
-            if !self.fin {
-                return Err(Error::FragmentedControlFrame);
-            }
-
-            if self.payload().len() > MAX_CONTROL_FRAME_PAYLOAD {
-                return Err(Error::ControlFrameTooLarge(self.payload().len()));
-            }
-
-            if self.rsv1 || self.rsv2 || self.rsv3 {
-                return Err(Error::ReservedBitsSet);
-            }
-        }
-
-        Ok(())
+        validate_control_frame(
+            self.fin,
+            self.opcode,
+            self.payload().len(),
+            self.rsv1,
+            self.rsv2,
+            self.rsv3,
+        )
     }
 
     /// Write the frame to a buffer.
@@ -1068,5 +1145,60 @@ mod tests {
         assert!(result.is_ok());
         let (frame, _) = result.unwrap();
         assert_eq!(frame.payload().len(), 300);
+    }
+
+    #[test]
+    fn test_parse_rejects_non_minimal_16bit_length() {
+        let data = &[0x82, 0x7e, 0x00, 0x01, b'A'];
+        let result = Frame::parse(data);
+        assert!(matches!(result, Err(Error::InvalidFrame(_))));
+    }
+
+    #[test]
+    fn test_parse_rejects_non_minimal_64bit_length() {
+        let mut data = vec![0x82, 0x7f];
+        data.extend_from_slice(&256u64.to_be_bytes());
+        let result = Frame::parse(&data);
+        assert!(matches!(result, Err(Error::InvalidFrame(_))));
+    }
+
+    #[test]
+    fn test_parse_rejects_64bit_length_msb_set() {
+        let mut data = vec![0x82, 0x7f];
+        data.extend_from_slice(&(1u64 << 63).to_be_bytes());
+        let result = Frame::parse(&data);
+        assert!(matches!(result, Err(Error::InvalidFrame(_))));
+    }
+
+    #[test]
+    fn test_parse_zero_copy_rejects_invalid_length_encodings() {
+        let non_minimal_16 = Bytes::from_static(&[0x82, 0x7e, 0x00, 0x01, b'A']);
+        assert!(matches!(
+            Frame::parse_zero_copy(&non_minimal_16),
+            Err(Error::InvalidFrame(_))
+        ));
+
+        let mut non_minimal_64 = vec![0x82, 0x7f];
+        non_minimal_64.extend_from_slice(&256u64.to_be_bytes());
+        assert!(matches!(
+            Frame::parse_zero_copy(&Bytes::from(non_minimal_64)),
+            Err(Error::InvalidFrame(_))
+        ));
+
+        let mut msb_set = vec![0x82, 0x7f];
+        msb_set.extend_from_slice(&(1u64 << 63).to_be_bytes());
+        assert!(matches!(
+            Frame::parse_zero_copy(&Bytes::from(msb_set)),
+            Err(Error::InvalidFrame(_))
+        ));
+    }
+
+    #[test]
+    fn test_close_reason_truncation_preserves_utf8() {
+        let reason = "é".repeat(100);
+        let frame = Frame::close(Some(1000), &reason);
+        let payload = frame.payload();
+        assert!(payload.len() <= MAX_CONTROL_FRAME_PAYLOAD);
+        assert!(std::str::from_utf8(&payload[2..]).is_ok());
     }
 }

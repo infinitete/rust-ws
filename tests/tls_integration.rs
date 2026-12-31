@@ -7,7 +7,7 @@ use rsws::tls::{TlsAcceptor, TlsConnector, TlsError};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio_rustls::rustls::{ClientConfig, RootCertStore, ServerConfig};
+use tokio_rustls::rustls::{ClientConfig, RootCertStore};
 
 fn generate_test_cert() -> (Vec<CertificateDer<'static>>, PrivateKeyDer<'static>) {
     let subject_alt_names = vec!["localhost".to_string()];
@@ -19,22 +19,17 @@ fn generate_test_cert() -> (Vec<CertificateDer<'static>>, PrivateKeyDer<'static>
     (vec![cert_der], key_der)
 }
 
-fn create_test_server_config(
-    certs: Vec<CertificateDer<'static>>,
-    key: PrivateKeyDer<'static>,
-) -> Arc<ServerConfig> {
-    let config = ServerConfig::builder()
-        .with_no_client_auth()
-        .with_single_cert(certs, key)
-        .unwrap();
-    Arc::new(config)
+fn test_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    Arc::new(rustls::crypto::aws_lc_rs::default_provider())
 }
 
 fn create_test_client_config(server_cert: CertificateDer<'static>) -> Arc<ClientConfig> {
     let mut root_store = RootCertStore::empty();
     root_store.add(server_cert).unwrap();
 
-    let config = ClientConfig::builder()
+    let config = ClientConfig::builder_with_provider(test_provider())
+        .with_safe_default_protocol_versions()
+        .unwrap()
         .with_root_certificates(root_store)
         .with_no_client_auth();
     Arc::new(config)
@@ -43,7 +38,7 @@ fn create_test_client_config(server_cert: CertificateDer<'static>) -> Arc<Client
 #[tokio::test]
 async fn test_tls_client_server_handshake() {
     let (certs, key) = generate_test_cert();
-    let server_config = create_test_server_config(certs.clone(), key);
+    let server_config = rsws::tls::server_config(certs.clone(), key).unwrap();
     let client_config = create_test_client_config(certs[0].clone());
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

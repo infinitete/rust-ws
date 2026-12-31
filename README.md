@@ -328,7 +328,7 @@ cargo bench --bench utf8        # UTF-8 validation throughput
 - Configurable size limits (DoS protection)
 - Proper masking enforcement per role
 - Cryptographically secure mask generation (v0.2.2+)
-- Decompression bomb protection with ratio limits (v0.2.2+)
+- Decompression bomb protection with decompressed size limits (v0.2.2+)
 
 ### Autobahn Test Suite
 

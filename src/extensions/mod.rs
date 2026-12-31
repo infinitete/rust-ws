@@ -332,6 +332,14 @@ pub trait Extension: Send + Sync {
     fn offer_params(&self) -> Vec<ExtensionParam> {
         Vec::new()
     }
+
+    /// Inform an extension of the connection's maximum message size.
+    ///
+    /// Extensions that expand payloads (for example decompression) must not
+    /// produce output larger than this limit. The default implementation does
+    /// nothing, and implementations are expected to clamp to the stricter of
+    /// their own configuration and this value.
+    fn set_max_message_size(&mut self, _max_size: usize) {}
 }
 
 /// Registry for managing multiple WebSocket extensions.
@@ -533,6 +541,13 @@ impl ExtensionRegistry {
             self.extensions[idx].decode(frame)?;
         }
         Ok(())
+    }
+
+    /// Propagate the connection's maximum message size to all registered extensions.
+    pub fn set_max_message_size(&mut self, max_size: usize) {
+        for extension in &mut self.extensions {
+            extension.set_max_message_size(max_size);
+        }
     }
 
     /// Format accepted extensions for Sec-WebSocket-Extensions response header.

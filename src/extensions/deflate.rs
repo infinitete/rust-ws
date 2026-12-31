@@ -1,16 +1,20 @@
 //! Permessage-deflate WebSocket compression extension (RFC 7692).
 
+use flate2::{Compress, Compression, Decompress, FlushCompress, FlushDecompress, Status};
+
 use crate::error::{Error, Result};
 use crate::extensions::{Extension, ExtensionParam, RsvBits};
 use crate::protocol::Frame;
-use flate2::{Compress, Compression, Decompress, FlushCompress, FlushDecompress};
 
 const MIN_WINDOW_BITS: u8 = 8;
 const MAX_WINDOW_BITS: u8 = 15;
 const DEFAULT_WINDOW_BITS: u8 = 15;
 const DEFLATE_TRAILER: [u8; 4] = [0x00, 0x00, 0xff, 0xff];
 const MAX_COMPRESSION_ITERATIONS: usize = 100_000;
-const MAX_DECOMPRESSION_RATIO: usize = 100;
+const MIN_OUTPUT_CHUNK_SIZE: usize = 256;
+const OUTPUT_CHUNK_SIZE: usize = 4096;
+const INITIAL_OUTPUT_CAPACITY_LIMIT: usize = 64 * 1024;
+const INITIAL_OUTPUT_CAPACITY_SLACK: usize = 64;
 const DEFAULT_MAX_DECOMPRESSED_SIZE: usize = 64 * 1024 * 1024;
 
 /// Configuration for the permessage-deflate extension.
@@ -29,7 +33,10 @@ pub struct DeflateConfig {
     /// Compression level (0-9, default 6). Higher = better compression, slower.
     pub compression_level: u32,
     /// Maximum decompressed message size in bytes (default 64MB).
-    /// Prevents decompression bomb attacks.
+    ///
+    /// Prevents decompression bomb attacks. When used with a connection, this
+    /// value is clamped to `Limits::max_message_size` through
+    /// `Extension::set_max_message_size`.
     pub max_decompressed_size: usize,
 }
 
@@ -197,7 +204,13 @@ impl DeflateExtension {
         }
 
         let encoder = self.ensure_encoder()?;
-        let mut compressed = Vec::with_capacity(data.len());
+        let mut chunk_size = data.len().clamp(MIN_OUTPUT_CHUNK_SIZE, OUTPUT_CHUNK_SIZE);
+        let initial_capacity = data
+            .len()
+            .min(INITIAL_OUTPUT_CAPACITY_LIMIT)
+            .max(chunk_size);
+        let mut compressed =
+            Vec::with_capacity(initial_capacity.saturating_add(INITIAL_OUTPUT_CAPACITY_SLACK));
         let mut input_pos = 0;
         let mut iterations = 0;
 
@@ -208,25 +221,21 @@ impl DeflateExtension {
                     "Compression exceeded max iterations".into(),
                 ));
             }
-            let remaining = &data[input_pos..];
-            if remaining.is_empty() {
-                break;
-            }
 
             let old_len = compressed.len();
-            compressed.resize(old_len + 4096, 0);
+            compressed.resize(old_len + chunk_size, 0);
 
             let before_in = encoder.total_in();
             let before_out = encoder.total_out();
 
-            let flush = if input_pos + remaining.len() >= data.len() {
-                FlushCompress::Sync
+            let (input, flush) = if input_pos < data.len() {
+                (&data[input_pos..], FlushCompress::None)
             } else {
-                FlushCompress::None
+                (&[][..], FlushCompress::Sync)
             };
 
-            encoder
-                .compress(remaining, &mut compressed[old_len..], flush)
+            let status = encoder
+                .compress(input, &mut compressed[old_len..], flush)
                 .map_err(|e| Error::Extension(format!("Compression failed: {}", e)))?;
 
             let consumed = (encoder.total_in() - before_in) as usize;
@@ -236,14 +245,29 @@ impl DeflateExtension {
             input_pos += consumed;
 
             if consumed == 0 && produced == 0 {
+                if input_pos >= data.len() {
+                    break;
+                }
+                return Err(Error::Extension("Compression made no progress".into()));
+            }
+
+            // After all input has been consumed, keep calling Sync until the
+            // encoder has drained all pending output. Breaking as soon as the
+            // input slice is empty truncates compressed messages.
+            if input_pos >= data.len()
+                && flush == FlushCompress::Sync
+                && (produced == 0 || status == Status::StreamEnd)
+            {
                 break;
+            }
+
+            if produced == chunk_size && chunk_size < OUTPUT_CHUNK_SIZE {
+                chunk_size = chunk_size.saturating_mul(2).min(OUTPUT_CHUNK_SIZE);
             }
         }
 
-        if compressed.len() >= DEFLATE_TRAILER.len()
-            && compressed[compressed.len() - 4..] == DEFLATE_TRAILER
-        {
-            compressed.truncate(compressed.len() - 4);
+        if compressed.ends_with(&DEFLATE_TRAILER) {
+            compressed.truncate(compressed.len() - DEFLATE_TRAILER.len());
         }
 
         if (self.is_server && self.config.server_no_context_takeover)
@@ -260,15 +284,12 @@ impl DeflateExtension {
             return Ok(Vec::new());
         }
 
-        let mut input = data.to_vec();
-        input.extend_from_slice(&DEFLATE_TRAILER);
-
         let max_size = self.config.max_decompressed_size;
-        let max_ratio_size = data.len().saturating_mul(MAX_DECOMPRESSION_RATIO);
-
         let decoder = self.ensure_decoder()?;
-        let mut decompressed = Vec::with_capacity(data.len().min(4096));
-        let mut input_pos = 0;
+        let mut chunk_size = data.len().clamp(MIN_OUTPUT_CHUNK_SIZE, OUTPUT_CHUNK_SIZE);
+        let mut decompressed = Vec::with_capacity(chunk_size);
+        let mut data_pos = 0;
+        let mut trailer_pos = 0;
         let mut iterations = 0;
 
         loop {
@@ -278,49 +299,62 @@ impl DeflateExtension {
                     "Decompression exceeded max iterations".into(),
                 ));
             }
-            let remaining_input = &input[input_pos..];
-            if remaining_input.is_empty() {
-                break;
-            }
+
+            let (input, reading_trailer) = if data_pos < data.len() {
+                (&data[data_pos..], false)
+            } else {
+                (&DEFLATE_TRAILER[trailer_pos..], true)
+            };
 
             let old_len = decompressed.len();
-            decompressed.resize(old_len + 4096, 0);
+            let remaining_cap = max_size.saturating_sub(old_len);
+            // Allocate one extra byte when at the limit so that any further
+            // output is detected as exceeding max_size.
+            let max_chunk_size = if remaining_cap >= OUTPUT_CHUNK_SIZE {
+                OUTPUT_CHUNK_SIZE
+            } else {
+                remaining_cap.saturating_add(1)
+            };
+            let current_chunk_size = chunk_size.min(max_chunk_size).max(1);
+            decompressed.resize(old_len + current_chunk_size, 0);
 
             let before_in = decoder.total_in();
             let before_out = decoder.total_out();
 
             let status = decoder
-                .decompress(
-                    remaining_input,
-                    &mut decompressed[old_len..],
-                    FlushDecompress::Sync,
-                )
+                .decompress(input, &mut decompressed[old_len..], FlushDecompress::Sync)
                 .map_err(|e| Error::Extension(format!("Decompression failed: {}", e)))?;
 
             let consumed = (decoder.total_in() - before_in) as usize;
             let produced = (decoder.total_out() - before_out) as usize;
 
             decompressed.truncate(old_len + produced);
-            input_pos += consumed;
+            if reading_trailer {
+                trailer_pos += consumed;
+            } else {
+                data_pos += consumed;
+            }
 
             if decompressed.len() > max_size {
-                return Err(Error::Extension(format!(
-                    "Decompressed size {} exceeds limit {}",
-                    decompressed.len(),
-                    max_size
-                )));
+                return Err(Error::MessageTooLarge {
+                    size: decompressed.len(),
+                    max: max_size,
+                });
             }
 
-            if decompressed.len() > max_ratio_size {
-                return Err(Error::Extension(format!(
-                    "Decompression ratio exceeded: {}x (max {}x)",
-                    decompressed.len() / data.len().max(1),
-                    MAX_DECOMPRESSION_RATIO
-                )));
-            }
-
-            if status == flate2::Status::StreamEnd || produced == 0 {
+            if status == Status::StreamEnd {
                 break;
+            }
+
+            if consumed == 0 && produced == 0 {
+                if data_pos >= data.len() && trailer_pos >= DEFLATE_TRAILER.len() {
+                    break;
+                }
+                return Err(Error::Extension("Decompression made no progress".into()));
+            }
+
+            if produced == current_chunk_size && chunk_size < OUTPUT_CHUNK_SIZE {
+                chunk_size = chunk_size.saturating_mul(2).min(OUTPUT_CHUNK_SIZE);
             }
         }
 
@@ -356,13 +390,8 @@ impl DeflateExtension {
     }
 }
 
-// SAFETY: `flate2::Compress` and `flate2::Decompress` are Send + Sync when using
-// the default miniz_oxide backend (pure Rust). The zlib feature also uses thread-safe
-// implementations. We verify this at compile time below.
-unsafe impl Send for DeflateExtension {}
-unsafe impl Sync for DeflateExtension {}
-
-// Compile-time verification that flate2 types are Send + Sync
+// Compile-time verification that flate2 types are Send + Sync. If these hold,
+// DeflateExtension automatically implements Send + Sync without unsafe impls.
 const _: () = {
     const fn assert_send<T: Send>() {}
     const fn assert_sync<T: Sync>() {}
@@ -508,6 +537,10 @@ impl Extension for DeflateExtension {
         }
 
         params
+    }
+
+    fn set_max_message_size(&mut self, max_size: usize) {
+        self.config.max_decompressed_size = self.config.max_decompressed_size.min(max_size);
     }
 }
 
@@ -781,6 +814,65 @@ mod tests {
         // Verify roundtrip works for second message
         server_ext.decode(&mut frame2).unwrap();
         assert_eq!(frame2.payload(), &message[..]);
+    }
+
+    fn pseudo_random_bytes(len: usize, mut seed: u64) -> Vec<u8> {
+        let mut out = Vec::with_capacity(len);
+        for _ in 0..len {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            out.push(seed as u8);
+        }
+        out
+    }
+
+    #[test]
+    fn test_large_compression_roundtrip_is_not_truncated() {
+        let mut client_ext = DeflateExtension::client(DeflateConfig::default());
+        let mut server_ext = DeflateExtension::server(DeflateConfig::default());
+        client_ext.negotiate(&[]).unwrap();
+        server_ext.negotiate(&[]).unwrap();
+
+        let messages = [
+            pseudo_random_bytes(10_000, 0x1234_5678),
+            pseudo_random_bytes(200_000, 0x9abc_def0),
+        ];
+
+        for data in messages {
+            let mut frame = Frame::binary(data.clone());
+            client_ext.encode(&mut frame).unwrap();
+            assert!(frame.rsv1);
+            server_ext.decode(&mut frame).unwrap();
+            assert_eq!(frame.payload(), data.as_slice());
+        }
+    }
+
+    #[test]
+    fn test_decompression_size_limit_is_enforced() {
+        let mut client_ext = DeflateExtension::client(DeflateConfig::default());
+        client_ext.negotiate(&[]).unwrap();
+        let mut server_ext = DeflateExtension::server(DeflateConfig {
+            max_decompressed_size: 1024,
+            ..DeflateConfig::default()
+        });
+        server_ext.negotiate(&[]).unwrap();
+
+        let data = vec![b'A'; 10_000];
+        let mut frame = Frame::binary(data);
+        client_ext.encode(&mut frame).unwrap();
+
+        let result = server_ext.decode(&mut frame);
+        assert!(matches!(result, Err(Error::MessageTooLarge { .. })));
+    }
+
+    #[test]
+    fn test_set_max_message_size_clamps_decompression_limit() {
+        let mut ext = DeflateExtension::server(DeflateConfig::default());
+        ext.set_max_message_size(4096);
+        assert_eq!(ext.config.max_decompressed_size, 4096);
+        ext.set_max_message_size(8192);
+        assert_eq!(ext.config.max_decompressed_size, 4096);
     }
 
     #[test]
