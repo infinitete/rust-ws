@@ -5,6 +5,9 @@
 .opencode/
 CLAUDE.md
 
+# IDE metadata
+.idea/
+
 # Vite cache
 .vite/
 
