@@ -1134,7 +1134,7 @@ dependencies = [
 
 [[package]]
 name = "rsws"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "axum",
  "base64",
